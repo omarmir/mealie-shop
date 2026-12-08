@@ -1,0 +1,43 @@
+# Mealie Shop
+
+A native Android client for shopping lists on your self-hosted Mealie server. Shop by category using Mealie’s label colours, add items with quantities and units, and check them off as you shop.
+
+<img src="play-store/phone-dark.jpg" alt="Shopping list in dark mode with colour-coded categories" width="260"> <img src="play-store/phone-light.jpg" alt="Shopping list in light mode" width="260">
+
+## Connect to Mealie
+
+1. Install the app on Android 8.0 or later.
+2. Open **Connection** and enter your Mealie server’s HTTPS URL.
+3. Sign in with the email and password you use for Mealie.
+4. Tap the list name to switch lists or create a new one.
+
+**Purchased** holds checked items and starts collapsed. Enable **Keep screen on** to prevent the display from sleeping while you shop. The appearance button switches between light mode and a pure black dark mode.
+
+Mealie Shop is an independent client. The app sends sign-in and shopping requests directly to the server you enter. See the [privacy policy](play-store/privacy-policy.html).
+
+## Build from source
+
+Install JDK 17 and Android SDK Platform 36, then set `JAVA_HOME` and `ANDROID_HOME`. Open the project in Android Studio or run the Gradle wrapper.
+
+```sh
+./gradlew assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Release builds require HTTPS. Debug builds accept HTTP for local development and show a warning before sign-in. Enter the server address in **Connection**.
+
+## Run the tests
+
+| Suite | What it covers | Command |
+| --- | --- | --- |
+| Unit | Server URL normalization and HTTPS validation | `./gradlew testDebugUnitTest --tests '*MealieUnitTest'` |
+| Integration | Login encoding, session headers, pagination, item writes, and auth errors against a local HTTP server | `./gradlew testDebugUnitTest --tests '*MealieIntegrationTest'` |
+| End-to-end | Android sign-in, categories, collapsed Purchased, dark mode, screen wake, and the full add-item form | `python3 tests/e2e_android.py emulator-5554` |
+
+To run the end-to-end suite, build the debug APK and start an unlocked, disposable Android emulator with an English system locale. Use `adb devices` to find its serial and pass that value to the script. The test installs the APK, clears Mealie Shop data on that emulator, and uses a local API fixture. It takes no Mealie account or network credentials.
+
+Run both JVM suites and release lint together with `./gradlew testDebugUnitTest lintRelease`.
+
+## Build for Google Play
+
+Run `./gradlew bundleRelease` to build the unsigned Android App Bundle. The [Play Console handoff](play-store/release.md) covers signing, review access, and store assets.
