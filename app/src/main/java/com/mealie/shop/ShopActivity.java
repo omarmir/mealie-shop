@@ -11,7 +11,10 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -33,11 +36,13 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class ShopActivity extends Activity {
+    private static final long POLL_INTERVAL_MS = 5_000;
     private boolean dark;
     private boolean purchasedExpanded;
     private int paper;
@@ -49,16 +54,23 @@ public final class ShopActivity extends Activity {
     private int line;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService pollWorker = Executors.newSingleThreadExecutor();
+    private final Handler pollHandler = new Handler(Looper.getMainLooper());
+    private final Runnable pollTask = this::poll;
     private SharedPreferences preferences;
     private LinearLayout root;
     private LinearLayout rows;
     private TextView currentList;
     private TextView status;
+    private Button connectionButton;
     private EditText entry;
     private TextView formStatus;
     private Mealie mealie;
     private JSONObject list;
     private boolean busy;
+    private boolean polling;
+    private String connectionError;
+    private int pollGeneration;
 
     @Override
     public void onCreate(Bundle state) {
@@ -138,7 +150,10 @@ public final class ShopActivity extends Activity {
         TextView brand = text("Mealie Shop", 16, accent);
         brand.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         header.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
-        header.addView(button("Connection", false, this::connection));
+        connectionButton = button("Connection", false, this::showConnection);
+        connectionButton.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        setConnectionError(connectionError);
+        header.addView(connectionButton);
         Button appearance = button(dark ? "☀︎" : "☾", false, this::toggleAppearance);
         appearance.setContentDescription(dark ? "Switch to light mode" : "Switch to dark mode");
         LinearLayout.LayoutParams appearanceSize = new LinearLayout.LayoutParams(dp(48), dp(48));
@@ -158,7 +173,6 @@ public final class ShopActivity extends Activity {
         currentList.setSingleLine(true);
         currentList.setEllipsize(android.text.TextUtils.TruncateAt.END);
         navigation.addView(currentList, new LinearLayout.LayoutParams(0, dp(60), 1));
-        navigation.addView(button("Refresh", false, this::refresh));
         LinearLayout.LayoutParams navigationSize = new LinearLayout.LayoutParams(-1, -2);
         navigationSize.topMargin = dp(18);
         root.addView(navigation, navigationSize);
@@ -326,9 +340,10 @@ public final class ShopActivity extends Activity {
             return () -> {
                 preferences.edit().putString("server", server).putString("token", candidate.sessionToken()).apply();
                 mealie = candidate;
+                setConnectionError(null);
                 show(loaded);
             };
-        });
+        }, true);
     }
 
     private void chooseList() {
@@ -382,12 +397,71 @@ public final class ShopActivity extends Activity {
         });
     }
 
-    private void refresh() {
-        if (list == null) {
-            chooseList();
-        } else {
-            open(list.optString("id"));
+    @Override
+    protected void onResume() {
+        super.onResume();
+        pollHandler.post(pollTask);
+    }
+
+    @Override
+    protected void onPause() {
+        pollHandler.removeCallbacks(pollTask);
+        pollGeneration++;
+        super.onPause();
+    }
+
+    private boolean screenIsOn() {
+        Display display = root.getDisplay();
+        return display != null && display.getState() == Display.STATE_ON;
+    }
+
+    private void poll() {
+        pollHandler.postDelayed(pollTask, POLL_INTERVAL_MS);
+        if (list == null || busy || polling || !screenIsOn()) return;
+
+        polling = true;
+        int generation = pollGeneration;
+        Mealie client = mealie;
+        String listId = list.optString("id");
+        pollWorker.execute(() -> {
+            JSONObject loaded = null;
+            String failure = null;
+            try {
+                loaded = client.list(listId);
+            } catch (Exception error) {
+                failure = syncErrorMessage(error);
+            }
+            JSONObject result = loaded;
+            String detail = failure;
+            runOnUiThread(() -> {
+                polling = false;
+                if (generation != pollGeneration || !screenIsOn()) return;
+                if (!Objects.equals(connectionError, detail)) setConnectionError(detail);
+                if (result != null && !result.toString().equals(list.toString())) show(result);
+            });
+        });
+    }
+
+    private void setConnectionError(String detail) {
+        connectionError = detail;
+        boolean failed = detail != null;
+        connectionButton.setText(failed ? "Connection !" : "Connection");
+        connectionButton.setContentDescription(failed ? "Connection error" : null);
+        connectionButton.setTextColor(failed ? (dark ? 0xffffb4a9 : 0xff9b2720) : accent);
+        connectionButton.setBackground(selectable(
+                failed ? (dark ? 0xff38211e : 0xfffbe5e1) : tint, 4));
+    }
+
+    private void showConnection() {
+        if (connectionError == null) {
+            connection();
+            return;
         }
+        dialog().setTitle("Connection error")
+                .setMessage(connectionError)
+                .setNeutralButton("Settings", (view, which) -> connection())
+                .setPositiveButton("Close", null)
+                .show();
     }
 
     private void add() {
@@ -544,6 +618,7 @@ public final class ShopActivity extends Activity {
     }
 
     private void show(JSONObject loaded) {
+        if (list != loaded) setConnectionError(null);
         if (list != null && loaded != null && !list.optString("id").equals(loaded.optString("id"))) {
             purchasedExpanded = false;
         }
@@ -695,7 +770,13 @@ public final class ShopActivity extends Activity {
     }
 
     private void run(Work work) {
+        run(work, false);
+    }
+
+    private void run(Work work, boolean connecting) {
         if (busy) return;
+        // Discard any poll that started before this user action.
+        pollGeneration++;
         busy = true;
         CharSequence previousStatus = status.getText();
         status.setText("Syncing with Mealie…");
@@ -714,14 +795,19 @@ public final class ShopActivity extends Activity {
                 runOnUiThread(() -> {
                     if (isDestroyed()) return;
                     busy = false;
-                    String message = error instanceof java.io.IOException
-                            ? "Could not sync. " + error.getMessage()
-                            : "Could not read the Mealie response.";
-                    status.setText(message);
+                    String message = syncErrorMessage(error);
+                    if (connecting) setConnectionError(message);
+                    status.setText(connecting ? previousStatus : message);
                     showFormStatus(message);
                 });
             }
         });
+    }
+
+    private String syncErrorMessage(Exception error) {
+        if (!(error instanceof java.io.IOException)) return "Could not read the Mealie response.";
+        String detail = error.getMessage();
+        return detail == null || detail.isEmpty() ? "Could not sync with Mealie." : "Could not sync. " + detail;
     }
 
     private void showFormStatus(String message) {
@@ -776,6 +862,7 @@ public final class ShopActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        pollWorker.shutdownNow();
         worker.shutdown();
         super.onDestroy();
     }

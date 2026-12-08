@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -50,6 +51,11 @@ class MealieFixture(BaseHTTPRequestHandler):
         if not self.signed_in():
             return
         path = urlsplit(self.path).path
+        if path == "/api/households/shopping/lists/weekly":
+            self.server.list_reads += 1
+            if self.server.unreachable:
+                self.connection.shutdown(socket.SHUT_RDWR)
+                return
         routes = {
             "/api/households/shopping/lists": page([{"id": "weekly", "name": "Weekly Shopping"}]),
             "/api/households/shopping/lists/weekly": {
@@ -146,6 +152,7 @@ def test_shopping(android, port):
     android.tap("SIGN IN")
 
     android.wait_for("Weekly Shopping  ▾")
+    android.assert_hidden("Refresh")
     android.wait_for("Produce")
     android.wait_for("Cherry tomatoes")
     android.wait_for("Purchased (1)  ▾")
@@ -181,10 +188,50 @@ def test_shopping(android, port):
     android.wait_for("3 tubs Skyr (Plain)")
 
 
+def test_polling(android, fixture, screenshot):
+    MealieFixture.items.append({
+        "id": "pears", "display": "Pears", "label": MealieFixture.labels[0], "checked": False,
+    })
+    android.wait_for("Pears")
+    fixture.unreachable = True
+    android.wait_for("Connection !")
+    android.wait_for("Pears")
+    if screenshot:
+        screenshot.parent.mkdir(parents=True, exist_ok=True)
+        screenshot.write_bytes(subprocess.check_output(
+            [*android.command, "exec-out", "screencap", "-p"], timeout=30
+        ))
+    android.tap("Connection !")
+    android.wait_for("Connection error")
+    assert any(node.get("text", "").startswith("Could not sync.") for node in android.nodes())
+    android.tap("SETTINGS")
+    android.wait_for("Sign in to Mealie")
+    android.tap("CANCEL")
+    fixture.unreachable = False
+    deadline = time.monotonic() + 18
+    while any(node.get("text") == "Connection !" for node in android.nodes()):
+        assert time.monotonic() < deadline, "Sync indicator stayed visible after recovery"
+
+    for key in ("KEYCODE_HOME", "KEYCODE_SLEEP"):
+        android.shell("input", "keyevent", key)
+        reads = fixture.list_reads
+        time.sleep(6)
+        assert fixture.list_reads == reads, f"List polled after {key}"
+        if key == "KEYCODE_SLEEP":
+            android.shell("input", "keyevent", "KEYCODE_WAKEUP")
+            android.shell("wm", "dismiss-keyguard")
+        android.shell("am", "start", "-W", "-n", f"{PACKAGE}/.ShopActivity")
+        deadline = time.monotonic() + 18
+        while fixture.list_reads == reads:
+            assert time.monotonic() < deadline, f"Polling did not resume after {key}"
+            time.sleep(0.25)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("serial", help="Serial of a disposable, unlocked Android emulator")
     parser.add_argument("--apk", type=Path, default=ROOT / "app/build/outputs/apk/debug/app-debug.apk")
+    parser.add_argument("--screenshot", type=Path, help="Save the sync outage screenshot as a PNG")
     args = parser.parse_args()
     android = Android(args.serial)
     if not args.serial.startswith("emulator-") or android.shell("getprop", "ro.kernel.qemu").strip() != "1":
@@ -192,10 +239,13 @@ def main():
     android.adb("install", "-r", str(args.apk))
     android.shell("pm", "clear", PACKAGE)
     with ThreadingHTTPServer(("127.0.0.1", 0), MealieFixture) as fixture:
+        fixture.list_reads = 0
+        fixture.unreachable = False
         worker = threading.Thread(target=fixture.serve_forever, daemon=True)
         worker.start()
         try:
             test_shopping(android, fixture.server_port)
+            test_polling(android, fixture, args.screenshot)
         finally:
             fixture.shutdown()
             worker.join()
