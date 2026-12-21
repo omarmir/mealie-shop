@@ -21,6 +21,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.view.Display;
+import android.view.accessibility.AccessibilityManager;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -39,7 +40,6 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.time.LocalDate;
-import java.time.ZoneId;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.ArrayList;
@@ -78,6 +78,7 @@ public final class ShopActivity extends Activity {
     private ScrollView scroll;
     private LinearLayout undoBar;
     private LocalDate renderedDay;
+    private LocalDate lastSyncDay;
     private final Runnable hideUndo = this::dismissUndo;
     private TextView currentList;
     private ImageButton addIcon;
@@ -269,10 +270,16 @@ public final class ShopActivity extends Activity {
 
         undoBar = new LinearLayout(this);
         undoBar.setGravity(Gravity.CENTER_VERTICAL);
-        undoBar.setBackground(shape(ink, 6));
-        undoBar.setPadding(dp(14), 0, 0, 0);
+        GradientDrawable bar = shape(dark ? 0xff25262b : 0xff20382e, 12);
+        if (dark) bar.setStroke(dp(1), 0xff36373d);
+        undoBar.setBackground(bar);
+        undoBar.setElevation(dp(5));
+        undoBar.setClickable(true);
+        undoBar.setPaddingRelative(dp(16), dp(2), dp(4), dp(2));
         undoBar.setVisibility(View.GONE);
-        root.addView(undoBar);
+        FrameLayout.LayoutParams undoSize = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        undoSize.bottomMargin = dp(12);
+        viewport.addView(undoBar, undoSize);
     }
 
     private ToggleButton screenToggle() {
@@ -533,7 +540,9 @@ public final class ShopActivity extends Activity {
 
     private void poll() {
         pollHandler.postDelayed(pollTask, POLL_INTERVAL_MS);
-        if (list == null || busy || polling || !screenIsOn()) return;
+        if (list == null || busy || !screenIsOn()) return;
+        if (!LocalDate.now().equals(renderedDay)) show(list);
+        if (polling) return;
 
         polling = true;
         int generation = pollGeneration;
@@ -558,7 +567,7 @@ public final class ShopActivity extends Activity {
                 }
                 String detail = error == null ? null : syncErrorMessage(error);
                 if (!Objects.equals(connectionError, detail)) setConnectionError(detail);
-                if (result != null && (!LocalDate.now().equals(renderedDay)
+                if (result != null && (!LocalDate.now().equals(lastSyncDay)
                         || !result.toString().equals(list.toString()))) show(result);
             });
         });
@@ -764,6 +773,7 @@ public final class ShopActivity extends Activity {
             todayExpanded = false;
             purchasedExpanded = false;
         }
+        JSONObject previousList = list;
         list = loaded;
         rows.removeAllViews();
         addIcon.setEnabled(list != null);
@@ -785,13 +795,20 @@ public final class ShopActivity extends Activity {
         ArrayList<JSONObject> active = new ArrayList<>();
         ArrayList<JSONObject> today = new ArrayList<>();
         ArrayList<JSONObject> previous = new ArrayList<>();
-        renderedDay = LocalDate.now();
-        Set<String> local = checkedToday();
-        ZoneId zone = ZoneId.systemDefault();
+        LocalDate day = LocalDate.now();
+        Set<String> checked = checkedOn(day);
+        if (loaded != previousList) {
+            Set<String> synced = PurchaseHistory.reconcile(checked,
+                    day.equals(lastSyncDay) ? previousList : null, loaded);
+            lastSyncDay = day;
+            if (!synced.equals(checked)) saveChecks(day, synced);
+            checked = synced;
+        }
+        renderedDay = day;
         for (JSONObject item : sorted) {
             if (!item.optBoolean("checked")) {
                 active.add(item);
-            } else if (Mealie.purchasedToday(item, renderedDay, zone, local)) {
+            } else if (checked.contains(item.optString("id"))) {
                 today.add(item);
             } else {
                 previous.add(item);
@@ -819,34 +836,55 @@ public final class ShopActivity extends Activity {
         if (expanded) renderCategories(items);
     }
 
-    private Set<String> checkedToday() {
-        return LocalDate.now().toString().equals(preferences.getString("purchaseDay", ""))
+    private void saveChecks(LocalDate day, Set<String> ids) {
+        preferences.edit().putString("purchaseDay", day.toString()).putStringSet("checks", ids).apply();
+    }
+
+    private Set<String> checkedOn(LocalDate day) {
+        return day.toString().equals(preferences.getString("purchaseDay", ""))
                 ? new HashSet<>(preferences.getStringSet("checks", java.util.Collections.emptySet()))
                 : new HashSet<>();
     }
 
     private void check(String id, String name, boolean checked) {
         change(() -> mealie.check(id, checked), () -> {
-            Set<String> ids = checkedToday();
+            LocalDate day = LocalDate.now();
+            Set<String> ids = checkedOn(day);
             if (checked) ids.add(id);
             else ids.remove(id);
-            preferences.edit().putString("purchaseDay", LocalDate.now().toString())
-                    .putStringSet("checks", ids).apply();
+            saveChecks(day, ids);
             dismissUndo();
             if (!checked) return;
-            TextView notice = text("Purchased " + name, 15, paper);
+            TextView notice = text("Checked off " + name, 15, 0xfff5f6f6);
             notice.setSingleLine();
             notice.setEllipsize(android.text.TextUtils.TruncateAt.END);
             notice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
             undoBar.addView(notice, new LinearLayout.LayoutParams(0, -2, 1));
-            undoBar.addView(button("Undo", false, () -> check(id, name, false)));
+            Button undo = button("Undo", false, () -> check(id, name, false));
+            undo.setTextColor(dark ? 0xffa8c5ff : 0xffaff1c5);
+            undo.setBackground(selectable(Color.TRANSPARENT, 10));
+            undoBar.addView(undo);
+            undoBar.setTranslationY(dp(12));
+            undoBar.setAlpha(0f);
             undoBar.setVisibility(View.VISIBLE);
-            pollHandler.postDelayed(hideUndo, 8000);
+            undoBar.animate().translationY(0).alpha(1f).setDuration(160).start();
+            // Let the final row scroll clear of the floating action.
+            rows.setPadding(0, dp(56), 0, dp(80));
+            int timeout = 8000;
+            if (Build.VERSION.SDK_INT >= 29) {
+                AccessibilityManager manager = getSystemService(AccessibilityManager.class);
+                timeout = manager.getRecommendedTimeoutMillis(timeout,
+                        AccessibilityManager.FLAG_CONTENT_TEXT
+                        | AccessibilityManager.FLAG_CONTENT_CONTROLS);
+            }
+            pollHandler.postDelayed(hideUndo, timeout);
         });
     }
 
     private void dismissUndo() {
         pollHandler.removeCallbacks(hideUndo);
+        undoBar.animate().cancel();
+        rows.setPadding(0, dp(56), 0, dp(16));
         undoBar.removeAllViews();
         undoBar.setVisibility(View.GONE);
     }

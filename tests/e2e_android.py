@@ -2,6 +2,7 @@
 """Drive the installed debug UI against a disposable Mealie API fixture."""
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -180,6 +181,9 @@ def test_shopping(android, port):
     android.tap("Previously purchased (1)  ▴")
     android.assert_hidden("Lemons")
 
+    # A bulk edit can touch every timestamp without changing a purchase.
+    for item in MealieFixture.items:
+        item["updatedAt"] = datetime.now(timezone.utc).isoformat()
     android.tap("Cherry tomatoes")
     android.wait_for("Purchased today (1)  ▾")
     android.wait_for("Previously purchased (1)  ▾")

@@ -1,6 +1,6 @@
 # Play Console handoff
 
-The release targets Android 16 (API 36), runs on Android 8.0 or later, and uses package ID `com.mealie.shop`. Version 1.3 has version code 5. The Play build accepts HTTPS Mealie addresses. The debug APK also supports HTTP servers for development.
+The release targets Android 16 (API 36), runs on Android 8.0 or later, and uses package ID `com.mealie.shop`. Version 1.6 has version code 8. The Play build accepts HTTPS Mealie addresses. The debug APK also supports HTTP servers for development.
 
 1. Sign the release AAB with the developer account’s upload key and enroll in Play App Signing. Use Android Studio’s **Generate Signed Bundle / APK** with the **release** build variant, or sign the existing AAB with `jarsigner` using your upload keystore and alias. Keep the upload key outside the source tree.
 2. Enter the store listing copy, icon, feature graphic, and phone screenshots. Provide the developer support email.

@@ -4,13 +4,6 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.IOException;
-import java.time.LocalDate;
-import java.time.LocalDateTime;
-import java.time.OffsetDateTime;
-import java.time.ZoneId;
-import java.time.ZoneOffset;
-import java.time.format.DateTimeParseException;
-import java.util.Set;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
@@ -86,23 +79,6 @@ final class Mealie {
                 .put("note", note).put("quantity", quantity)
                 .put("foodId", foodId).put("unitId", unitId).put("labelId", labelId);
         request("POST", "items", item);
-    }
-
-    static boolean purchasedToday(JSONObject item, LocalDate today, ZoneId zone, Set<String> local) {
-        // Mealie exposes the last edit time, with no separate checked timestamp.
-        if (local.contains(item.optString("id"))) return true;
-        String stamp = item.optString("updatedAt", "");
-        if (stamp.isEmpty()) return false;
-        try {
-            return OffsetDateTime.parse(stamp).atZoneSameInstant(zone).toLocalDate().equals(today);
-        } catch (DateTimeParseException noOffset) {
-            try {
-                return LocalDateTime.parse(stamp).atOffset(ZoneOffset.UTC)
-                        .atZoneSameInstant(zone).toLocalDate().equals(today);
-            } catch (DateTimeParseException missing) {
-                return false;
-            }
-        }
     }
 
     void check(String id, boolean checked) throws Exception {

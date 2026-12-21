@@ -1,34 +1,45 @@
 package com.mealie.shop;
 
 import org.junit.Test;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.time.LocalDate;
-import java.time.ZoneId;
+import java.io.IOException;
 import java.util.Collections;
 import java.util.Set;
-
-import java.io.IOException;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 
 public final class MealieUnitTest {
+    private JSONObject listWithChecks(int count) throws Exception {
+        JSONArray items = new JSONArray();
+        for (int i = 0; i < 51; i++) {
+            items.put(new JSONObject().put("id", "item-" + i).put("checked", i < count)
+                    .put("updatedAt", java.time.Instant.now().toString()));
+        }
+        return new JSONObject().put("id", "weekly").put("listItems", items);
+    }
+
     @Test
-    public void purchasesUseLocalMidnightAndHandleMissingDates() throws Exception {
-        LocalDate today = LocalDate.of(2026, 12, 20);
-        ZoneId zone = ZoneId.of("America/Toronto");
-        Set<String> local = Collections.singleton("local");
-        JSONObject item = new JSONObject().put("id", "remote");
-        assertEquals(false, Mealie.purchasedToday(item, today, zone, local));
-        item.put("updatedAt", "2026-12-20T04:59:59Z");
-        assertEquals(false, Mealie.purchasedToday(item, today, zone, local));
-        item.put("updatedAt", "2026-12-20T05:00:00.000000");
-        assertEquals(true, Mealie.purchasedToday(item, today, zone, local));
-        item.put("updatedAt", "2026-12-21T01:00:00+02:00");
-        assertEquals(true, Mealie.purchasedToday(item, today, zone, local));
-        item.put("updatedAt", "bad-date").put("id", "local");
-        assertEquals(true, Mealie.purchasedToday(item, today, zone, local));
+    public void editingAllItemsDoesNotTurnOldPurchasesIntoTodaysPurchases() throws Exception {
+        Set<String> none = Collections.emptySet();
+        JSONObject original = listWithChecks(50);
+        assertEquals(none, PurchaseHistory.reconcile(none, null, original));
+        assertEquals(none, PurchaseHistory.reconcile(none, original, listWithChecks(50)));
+        Set<String> local = Collections.singleton("item-5");
+        assertEquals(local, PurchaseHistory.reconcile(local, null, original));
+    }
+
+    @Test
+    public void syncedCheckAndUndoOnlyAffectTheChangedItem() throws Exception {
+        JSONObject before = listWithChecks(50);
+        JSONObject after = listWithChecks(51);
+        Set<String> today = PurchaseHistory.reconcile(Collections.emptySet(), before, after);
+        assertEquals(Collections.singleton("item-50"), today);
+        assertEquals(Collections.emptySet(), PurchaseHistory.reconcile(today, after, before));
+        before.put("id", "other-list");
+        assertEquals(Collections.emptySet(), PurchaseHistory.reconcile(Collections.emptySet(), before, after));
     }
 
     @Test
