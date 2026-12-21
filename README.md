@@ -11,7 +11,11 @@ A native Android client for shopping lists on your self-hosted Mealie server. Sh
 3. Sign in with the email and password you use for Mealie.
 4. Tap the list name to switch lists or create a new one.
 
-**Purchased** holds checked items and starts collapsed. Enable **Keep screen on** to prevent the display from sleeping while you shop. The appearance button switches between light mode and a pure black dark mode.
+With a screen lock enabled, leave **Save login with device unlock** checked to encrypt your login. Confirm your identity when saving it and when signing back in after a restart or an expired session. Android 11 and later support strong biometrics or the device screen lock. Earlier versions use the screen lock. On upgrade, sign in once to replace the old session token.
+
+Checked items move to **Purchased today** or **Previously purchased**. Tap a section to expand it, or tap **Undo** within eight seconds of a check-off. For synced items the app uses Mealie’s last update time in your device’s time zone, so editing a purchased item can move it to today. The compact top bar contains the list selector and icons for Connection, Keep screen on, appearance, and Add. Long-press the list name to see how many items remain. Swipe up to hide it and swipe down anywhere in the list to bring it back.
+
+Tap the phone icon to toggle **Keep screen on**. The phone is outlined when off and filled when on. The appearance button shows an outlined moon in light mode and an outlined sun in dark mode.
 
 Mealie Shop is an independent client. The app sends sign-in and shopping requests directly to the server you enter. See the [privacy policy](play-store/privacy-policy.html).
 
@@ -32,7 +36,7 @@ Release builds require HTTPS. Debug builds accept HTTP for local development and
 | --- | --- | --- |
 | Unit | Server URL normalization and HTTPS validation | `./gradlew testDebugUnitTest --tests '*MealieUnitTest'` |
 | Integration | Login encoding, session headers, pagination, item writes, and auth errors against a local HTTP server | `./gradlew testDebugUnitTest --tests '*MealieIntegrationTest'` |
-| End-to-end | Android sign-in, categories, collapsed Purchased, dark mode, screen wake, and the full add-item form | `python3 tests/e2e_android.py emulator-5554` |
+| End-to-end | Android sign-in, categories, purchase sections, Undo, dark mode, screen wake, and the full add-item form | `python3 tests/e2e_android.py emulator-5554` |
 
 To run the end-to-end suite, build the debug APK and start an unlocked, disposable Android emulator with an English system locale. Use `adb devices` to find its serial and pass that value to the script. The test installs the APK, clears Mealie Shop data on that emulator, and uses a local API fixture. It takes no Mealie account or network credentials.
 

@@ -4,6 +4,13 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeParseException;
+import java.util.Set;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
@@ -39,8 +46,10 @@ final class Mealie {
         return new Mealie(server, response.getString("access_token"));
     }
 
-    String sessionToken() {
-        return token;
+    static final class SessionExpired extends IOException {
+        SessionExpired() {
+            super("Mealie denied access. Sign in again from Connection.");
+        }
     }
 
     JSONArray lists() throws Exception {
@@ -79,6 +88,23 @@ final class Mealie {
         request("POST", "items", item);
     }
 
+    static boolean purchasedToday(JSONObject item, LocalDate today, ZoneId zone, Set<String> local) {
+        // Mealie exposes the last edit time, with no separate checked timestamp.
+        if (local.contains(item.optString("id"))) return true;
+        String stamp = item.optString("updatedAt", "");
+        if (stamp.isEmpty()) return false;
+        try {
+            return OffsetDateTime.parse(stamp).atZoneSameInstant(zone).toLocalDate().equals(today);
+        } catch (DateTimeParseException noOffset) {
+            try {
+                return LocalDateTime.parse(stamp).atOffset(ZoneOffset.UTC)
+                        .atZoneSameInstant(zone).toLocalDate().equals(today);
+            } catch (DateTimeParseException missing) {
+                return false;
+            }
+        }
+    }
+
     void check(String id, boolean checked) throws Exception {
         JSONObject item = request("GET", "items/" + id, null);
         request("PUT", "items/" + id, item.put("checked", checked));
@@ -114,7 +140,7 @@ final class Mealie {
                 throw new IOException("Mealie rejected the sign-in. Check your email and password.");
             }
             if (status == 401 || status == 403) {
-                throw new IOException("Mealie denied access. Sign in again from Connection.");
+                throw new SessionExpired();
             }
             if (status < 200 || status >= 300) {
                 throw new IOException("Mealie returned HTTP " + status + ".");

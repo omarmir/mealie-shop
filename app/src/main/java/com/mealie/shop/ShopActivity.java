@@ -1,6 +1,12 @@
 package com.mealie.shop;
 
 import android.app.Activity;
+import android.app.KeyguardManager;
+import android.content.Intent;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
+import android.os.CancellationSignal;
+import android.widget.Toast;
 import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
@@ -19,18 +25,23 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
-import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import android.widget.Switch;
+import android.widget.ToggleButton;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -45,6 +56,10 @@ public final class ShopActivity extends Activity {
     private static final long POLL_INTERVAL_MS = 5_000;
     private boolean dark;
     private boolean purchasedExpanded;
+    private boolean todayExpanded;
+    private final CancellationSignal authentication = new CancellationSignal();
+    private Runnable afterUnlock;
+    private static final int UNLOCK = 42;
     private int paper;
     private int ink;
     private int accent;
@@ -60,10 +75,15 @@ public final class ShopActivity extends Activity {
     private SharedPreferences preferences;
     private LinearLayout root;
     private LinearLayout rows;
+    private ScrollView scroll;
+    private LinearLayout undoBar;
+    private LocalDate renderedDay;
+    private final Runnable hideUndo = this::dismissUndo;
     private TextView currentList;
-    private TextView status;
-    private Button connectionButton;
-    private EditText entry;
+    private ImageButton addIcon;
+    private ImageButton connectionIcon;
+    private LinearLayout toolbar;
+    private boolean hidingToolbar;
     private TextView formStatus;
     private Mealie mealie;
     private JSONObject list;
@@ -82,13 +102,61 @@ public final class ShopActivity extends Activity {
         setKeepScreenOn(preferences.getBoolean("keepScreenOn", false));
         applyAppearance();
         build();
-        String server = preferences.getString("server", "");
-        String token = preferences.getString("token", "");
-        if (token.isEmpty()) {
-            connection();
+        preferences.edit().remove("token").apply();
+        reconnect();
+    }
+
+    private boolean secure() {
+        return getSystemService(KeyguardManager.class).isDeviceSecure();
+    }
+
+    private void reconnect() {
+        if (preferences.contains("login") && secure()) {
+            authenticate("Sign in to Mealie", () -> connect(preferences.getString("server", ""), null, null, false));
         } else {
-            connect(server, token, null);
+            connection();
         }
+    }
+
+    private void authenticate(String title, Runnable success) {
+        if (afterUnlock != null) return;
+        afterUnlock = success;
+        if (Build.VERSION.SDK_INT >= 30) {
+            new BiometricPrompt.Builder(this).setTitle(title)
+                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG
+                            | BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                    .build().authenticate(authentication, getMainExecutor(),
+                            new BiometricPrompt.AuthenticationCallback() {
+                                @Override
+                                public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                                    unlocked(true);
+                                }
+
+                                @Override
+                                public void onAuthenticationError(int code, CharSequence message) {
+                                    unlocked(false);
+                                }
+                            });
+        } else {
+            Intent intent = getSystemService(KeyguardManager.class)
+                    .createConfirmDeviceCredentialIntent(title, null);
+            if (intent != null) startActivityForResult(intent, UNLOCK);
+            else unlocked(false);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == UNLOCK) unlocked(result == RESULT_OK);
+    }
+
+    private void unlocked(boolean ok) {
+        Runnable action = afterUnlock;
+        afterUnlock = null;
+        if (action == null || isDestroyed()) return;
+        if (ok) action.run();
+        else Toast.makeText(this, "Device unlock cancelled. Use Connection to try again.", Toast.LENGTH_LONG).show();
     }
 
     private void applyAppearance() {
@@ -107,13 +175,16 @@ public final class ShopActivity extends Activity {
 
     private void toggleAppearance() {
         if (busy) return;
-        String draft = entry.getText().toString();
+        int scrollY = scroll.getScrollY();
         dark = !dark;
         preferences.edit().putBoolean("dark", dark).apply();
         applyAppearance();
         build();
         show(list);
-        entry.setText(draft);
+        scroll.post(() -> {
+            scroll.scrollTo(0, scrollY);
+            resetToolbar();
+        });
     }
 
     private AlertDialog.Builder dialog() {
@@ -133,115 +204,116 @@ public final class ShopActivity extends Activity {
     private void build() {
         root = column();
         root.setBackgroundColor(paper);
-        root.setPadding(dp(20), dp(18), dp(20), 0);
+        root.setPadding(dp(20), 0, dp(20), 0);
         if (Build.VERSION.SDK_INT >= 35) {
             root.setOnApplyWindowInsetsListener((view, insets) -> {
                 android.graphics.Insets bars = insets.getInsets(
                         WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
-                view.setPadding(dp(20) + bars.left, dp(18) + bars.top,
+                view.setPadding(dp(20) + bars.left, bars.top,
                         dp(20) + bars.right, bars.bottom);
                 return insets;
             });
         }
         setContentView(root);
 
-        LinearLayout header = new LinearLayout(this);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView brand = text("Mealie Shop", 16, accent);
-        brand.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        header.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
-        connectionButton = button("Connection", false, this::showConnection);
-        connectionButton.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        setConnectionError(connectionError);
-        header.addView(connectionButton);
-        Button appearance = button(dark ? "☀︎" : "☾", false, this::toggleAppearance);
-        appearance.setContentDescription(dark ? "Switch to light mode" : "Switch to dark mode");
-        LinearLayout.LayoutParams appearanceSize = new LinearLayout.LayoutParams(dp(48), dp(48));
-        appearanceSize.leftMargin = dp(8);
-        header.addView(appearance, appearanceSize);
-        root.addView(header);
+        FrameLayout viewport = new FrameLayout(this);
+        root.addView(viewport, new LinearLayout.LayoutParams(-1, 0, 1));
+        scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        rows = column();
+        rows.setPadding(0, dp(56), 0, dp(16));
+        scroll.addView(rows);
+        viewport.addView(scroll);
 
-        LinearLayout navigation = new LinearLayout(this);
-        navigation.setGravity(Gravity.CENTER_VERTICAL);
+        toolbar = new LinearLayout(this);
+        toolbar.setGravity(Gravity.CENTER_VERTICAL);
+        toolbar.setBackgroundColor(paper);
+        toolbar.setClickable(true);
+        toolbar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        viewport.addView(toolbar, new FrameLayout.LayoutParams(-1, dp(56)));
+
         currentList = button("Shopping lists  ▾", false, this::chooseList);
         currentList.setBackground(selectable(paper, 4));
-        currentList.setPadding(0, 0, dp(8), 0);
+        currentList.setPaddingRelative(0, 0, dp(8), 0);
         currentList.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         currentList.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-        currentList.setTextSize(28);
+        currentList.setAutoSizeTextTypeUniformWithConfiguration(14, 18, 1,
+                android.util.TypedValue.COMPLEX_UNIT_SP);
         currentList.setTextColor(ink);
         currentList.setSingleLine(true);
         currentList.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        navigation.addView(currentList, new LinearLayout.LayoutParams(0, dp(60), 1));
-        LinearLayout.LayoutParams navigationSize = new LinearLayout.LayoutParams(-1, -2);
-        navigationSize.topMargin = dp(18);
-        root.addView(navigation, navigationSize);
-
-        status = text("", 14, muted);
-        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        status.setPadding(0, dp(4), 0, dp(16));
-        root.addView(status);
-
-        LinearLayout composer = new LinearLayout(this);
-        composer.setGravity(Gravity.CENTER_VERTICAL);
-        composer.setPadding(dp(12), dp(5), dp(5), dp(5));
-        GradientDrawable field = shape(surface, 6);
-        field.setStroke(dp(1), line);
-        composer.setBackground(field);
-        entry = new EditText(this);
-        entry.setSingleLine(true);
-        entry.setTextSize(16);
-        entry.setTextColor(ink);
-        entry.setHintTextColor(muted);
-        entry.setBackground(null);
-        entry.setPadding(dp(4), 0, dp(8), 0);
-        entry.setHint("Add an item");
-        entry.setEnabled(false);
-        entry.setImeOptions(EditorInfo.IME_ACTION_DONE);
-        entry.setOnEditorActionListener((view, action, event) -> {
-            if (action == EditorInfo.IME_ACTION_DONE) {
-                add();
-                return true;
+        toolbar.addView(currentList, new LinearLayout.LayoutParams(0, -1, 1));
+        connectionIcon = icon(R.drawable.ic_connection, "Connection", this::showConnection);
+        connectionIcon.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        setConnectionError(connectionError);
+        toolbar.addView(connectionIcon);
+        toolbar.addView(screenToggle(), new LinearLayout.LayoutParams(dp(48), dp(48)));
+        toolbar.addView(icon(dark ? R.drawable.ic_sun : R.drawable.ic_moon,
+                dark ? "Switch to light mode" : "Switch to dark mode", this::toggleAppearance));
+        addIcon = icon(R.drawable.ic_add, "Add item", this::add);
+        toolbar.addView(addIcon);
+        hidingToolbar = false;
+        scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> {
+            if (y <= 0) {
+                resetToolbar();
+            } else if (y < oldY && hidingToolbar) {
+                hidingToolbar = false;
+                toolbar.animate().translationY(0).setDuration(160).start();
+            } else if (y > oldY) {
+                hidingToolbar = true;
+                toolbar.animate().cancel();
+                float offset = toolbar.getTranslationY() - (y - oldY);
+                toolbar.setTranslationY(Math.max(-toolbar.getHeight(), offset));
             }
-            return false;
         });
-        composer.addView(entry, new LinearLayout.LayoutParams(0, dp(48), 1));
-        composer.addView(button("Add", true, this::add));
-        root.addView(composer);
 
-        ScrollView scroll = new ScrollView(this);
-        scroll.setClipToPadding(false);
-        scroll.setVerticalScrollBarEnabled(false);
-        scroll.setPadding(0, dp(16), 0, dp(16));
-        rows = column();
-        scroll.addView(rows);
-        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        undoBar = new LinearLayout(this);
+        undoBar.setGravity(Gravity.CENTER_VERTICAL);
+        undoBar.setBackground(shape(ink, 6));
+        undoBar.setPadding(dp(14), 0, 0, 0);
+        undoBar.setVisibility(View.GONE);
+        root.addView(undoBar);
+    }
 
-        Switch awake = new Switch(this);
-        awake.setText("Keep screen on");
-        awake.setTextColor(ink);
-        awake.setTextSize(15);
-        awake.setMinHeight(dp(48));
-        awake.setChecked(preferences.getBoolean("keepScreenOn", false));
-        int[][] switchStates = {{android.R.attr.state_checked}, {}};
-        awake.setThumbTintList(new ColorStateList(switchStates, new int[]{accent, muted}));
-        if (dark) {
-            GradientDrawable track = shape(Color.WHITE, 8);
-            track.setSize(dp(34), dp(14));
-            awake.setTrackDrawable(track);
-        }
-        int[] trackColors = dark ? new int[]{0xff527ac1, 0xff626773}
-                : new int[]{line, tint};
-        awake.setTrackTintList(new ColorStateList(switchStates, trackColors));
-        awake.setOnCheckedChangeListener((view, enabled) -> {
+    private ToggleButton screenToggle() {
+        ToggleButton toggle = new ToggleButton(this, null, android.R.attr.borderlessButtonStyle);
+        toggle.setTextOn("");
+        toggle.setTextOff("");
+        toggle.setContentDescription("Keep screen on");
+        toggle.setTooltipText("Keep screen on");
+        toggle.setPadding(0, 0, 0, 0);
+        toggle.setForeground(getDrawable(R.drawable.ic_keep_awake));
+        toggle.setForegroundGravity(Gravity.CENTER);
+        toggle.setForegroundTintList(ColorStateList.valueOf(accent));
+        toggle.setBackground(selectable(paper, 24));
+        toggle.setChecked(preferences.getBoolean("keepScreenOn", false));
+        toggle.setOnCheckedChangeListener((button, enabled) -> {
             preferences.edit().putBoolean("keepScreenOn", enabled).apply();
             setKeepScreenOn(enabled);
         });
-        root.addView(awake);
+        return toggle;
+    }
+
+    private void resetToolbar() {
+        hidingToolbar = false;
+        toolbar.animate().cancel();
+        toolbar.setTranslationY(0);
+    }
+
+    private ImageButton icon(int resource, String description, Runnable action) {
+        ImageButton button = new ImageButton(this);
+        button.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+        button.setImageResource(resource);
+        button.setContentDescription(description);
+        button.setTooltipText(description);
+        button.setColorFilter(accent);
+        button.setBackground(selectable(paper, 24));
+        button.setOnClickListener(view -> action.run());
+        return button;
     }
 
     private void connection() {
-        if (busy) return;
+        if (busy || afterUnlock != null) return;
         LinearLayout fields = column();
         fields.setPadding(dp(24), 0, dp(24), 0);
         EditText server = connectionField();
@@ -264,6 +336,14 @@ public final class ShopActivity extends Activity {
             size.bottomMargin = dp(10);
             fields.addView(field, size);
         }
+        CheckBox remember = new CheckBox(this);
+        remember.setTextColor(ink);
+        boolean canSave = secure();
+        remember.setText(canSave ? "Save login with device unlock" : "Set a screen lock to save your login");
+        remember.setChecked(canSave);
+        remember.setEnabled(canSave);
+        fields.addView(remember);
+
         AlertDialog dialog = dialog().setTitle("Sign in to Mealie")
                 .setMessage(BuildConfig.DEBUG ? "HTTP server addresses send credentials unencrypted."
                         : "Enter your Mealie server address and sign in with your account.")
@@ -282,10 +362,17 @@ public final class ShopActivity extends Activity {
                         password.setError("Enter your password");
                         return;
                     }
-                    connect(server.getText().toString().trim(), username, secret);
+                    String address = server.getText().toString().trim();
+                    connect(address, username, secret, remember.isChecked());
                     password.getText().clear();
                     dialog.dismiss();
                 }));
+        if (preferences.contains("login") && canSave) {
+            fields.addView(button("Use saved login", false, () -> {
+                dialog.dismiss();
+                reconnect();
+            }));
+        }
         showForm(dialog);
     }
 
@@ -294,12 +381,15 @@ public final class ShopActivity extends Activity {
                 .setMessage(android.text.Html.fromHtml(readPrivacyPolicy(),
                         android.text.Html.FROM_HTML_MODE_COMPACT))
                 .setPositiveButton("Close", null);
-        if (preferences.contains("token")) {
+        if (preferences.contains("server")) {
             privacy.setNeutralButton("Clear saved connection", (dialog, which) -> {
-                preferences.edit().remove("server").remove("token").remove("list").apply();
+                pollGeneration++;
+                preferences.edit().remove("server").remove("login").remove("list")
+                        .remove("checks").remove("purchaseDay").apply();
+                forgetKey();
+                setConnectionError(null);
                 mealie = null;
                 purchasedExpanded = false;
-                entry.setText("");
                 show(null);
             });
         }
@@ -323,10 +413,32 @@ public final class ShopActivity extends Activity {
         return field;
     }
 
-    private void connect(String server, String tokenOrEmail, String password) {
+    private void forgetKey() {
+        worker.execute(() -> {
+            try {
+                SavedLogin.delete();
+            } catch (Exception ignored) {
+                // The encrypted login has already been removed.
+            }
+        });
+    }
+
+    private void saveLogin(String server, String email, String password) {
         run(() -> {
-            Mealie candidate = password == null ? new Mealie(server, tokenOrEmail)
-                    : Mealie.signIn(server, tokenOrEmail, password);
+            try {
+                String login = SavedLogin.encrypt(server, email, password);
+                return () -> preferences.edit().putString("login", login).apply();
+            } catch (Exception error) {
+                throw new java.io.IOException("Login could not be saved. Sign in again next time.", error);
+            }
+        });
+    }
+
+    private void connect(String server, String email, String password, boolean remember) {
+        run(() -> {
+            Mealie candidate = email == null
+                    ? SavedLogin.signIn(server, preferences.getString("login", ""))
+                    : Mealie.signIn(server, email, password);
             JSONArray lists = candidate.lists();
             JSONObject selected = null;
             String savedId = preferences.getString("list", "");
@@ -338,17 +450,21 @@ public final class ShopActivity extends Activity {
             }
             JSONObject loaded = selected == null ? null : candidate.list(selected.getString("id"));
             return () -> {
-                preferences.edit().putString("server", server).putString("token", candidate.sessionToken()).apply();
+                if (email != null) {
+                    preferences.edit().putString("server", server).remove("login").apply();
+                    forgetKey();
+                }
                 mealie = candidate;
                 setConnectionError(null);
                 show(loaded);
+                if (remember) authenticate("Save Mealie login", () -> saveLogin(server, email, password));
             };
         }, true);
     }
 
     private void chooseList() {
         if (mealie == null) {
-            connection();
+            reconnect();
             return;
         }
         run(() -> {
@@ -425,31 +541,50 @@ public final class ShopActivity extends Activity {
         String listId = list.optString("id");
         pollWorker.execute(() -> {
             JSONObject loaded = null;
-            String failure = null;
+            Exception failure = null;
             try {
                 loaded = client.list(listId);
             } catch (Exception error) {
-                failure = syncErrorMessage(error);
+                failure = error;
             }
             JSONObject result = loaded;
-            String detail = failure;
+            Exception error = failure;
             runOnUiThread(() -> {
                 polling = false;
                 if (generation != pollGeneration || !screenIsOn()) return;
+                if (error instanceof Mealie.SessionExpired) {
+                    expired();
+                    return;
+                }
+                String detail = error == null ? null : syncErrorMessage(error);
                 if (!Objects.equals(connectionError, detail)) setConnectionError(detail);
-                if (result != null && !result.toString().equals(list.toString())) show(result);
+                if (result != null && (!LocalDate.now().equals(renderedDay)
+                        || !result.toString().equals(list.toString()))) show(result);
             });
         });
+    }
+
+    private void expired() {
+        // An open form may still reference the current list. Retry on the next focused poll.
+        if (!hasWindowFocus()) {
+            setConnectionError("Session expired. Sign in again from Connection.");
+            showFormStatus("Session expired. Close this form to sign in again.");
+            return;
+        }
+        mealie = null;
+        show(null);
+        Toast.makeText(this, "Session expired. Sign in again from Connection.", Toast.LENGTH_LONG).show();
+        reconnect();
     }
 
     private void setConnectionError(String detail) {
         connectionError = detail;
         boolean failed = detail != null;
-        connectionButton.setText(failed ? "Connection !" : "Connection");
-        connectionButton.setContentDescription(failed ? "Connection error" : null);
-        connectionButton.setTextColor(failed ? (dark ? 0xffffb4a9 : 0xff9b2720) : accent);
-        connectionButton.setBackground(selectable(
-                failed ? (dark ? 0xff38211e : 0xfffbe5e1) : tint, 4));
+        int color = failed ? (dark ? 0xffffb4a9 : 0xff9b2720) : accent;
+        connectionIcon.setColorFilter(color);
+        connectionIcon.setContentDescription(failed ? "Connection error" : "Connection");
+        connectionIcon.setBackground(selectable(
+                failed ? (dark ? 0xff38211e : 0xfffbe5e1) : paper, 24));
     }
 
     private void showConnection() {
@@ -469,7 +604,6 @@ public final class ShopActivity extends Activity {
         LinearLayout fields = column();
         fields.setPadding(dp(24), dp(12), dp(24), dp(8));
         EditText name = itemField(fields, "Item name", InputType.TYPE_CLASS_TEXT);
-        name.setText(entry.getText().toString());
         CatalogChoice food = new CatalogChoice(fields, "Choose food", "/api/foods", name);
         EditText quantity = itemField(fields, "Quantity", InputType.TYPE_CLASS_NUMBER
                 | InputType.TYPE_NUMBER_FLAG_DECIMAL);
@@ -510,10 +644,7 @@ public final class ShopActivity extends Activity {
                             : details.isEmpty() ? itemName : itemName + " — " + details;
                     String listId = list.optString("id");
                     change(() -> mealie.add(listId, itemNote, amount, food.id, unit.id, label.id),
-                            () -> {
-                                dialog.dismiss();
-                                entry.setText("");
-                            });
+                            dialog::dismiss);
                 }));
         showForm(dialog);
     }
@@ -609,25 +740,38 @@ public final class ShopActivity extends Activity {
         String id = list.optString("id");
         run(() -> {
             mutation.apply();
-            runOnUiThread(() -> {
-                if (!isDestroyed()) saved.run();
-            });
-            JSONObject loaded = mealie.list(id);
-            return () -> show(loaded);
+            try {
+                JSONObject loaded = mealie.list(id);
+                return () -> {
+                    saved.run();
+                    show(loaded);
+                };
+            } catch (Exception error) {
+                // The write succeeded even if the subsequent refresh failed.
+                runOnUiThread(() -> {
+                    if (!isDestroyed()) saved.run();
+                });
+                throw error;
+            }
         });
     }
 
     private void show(JSONObject loaded) {
         if (list != loaded) setConnectionError(null);
-        if (list != null && loaded != null && !list.optString("id").equals(loaded.optString("id"))) {
+        if (list == null || loaded == null || !list.optString("id").equals(loaded.optString("id"))) {
+            scroll.scrollTo(0, 0);
+            dismissUndo();
+            todayExpanded = false;
             purchasedExpanded = false;
         }
         list = loaded;
         rows.removeAllViews();
-        entry.setEnabled(list != null);
+        addIcon.setEnabled(list != null);
+        addIcon.setAlpha(list == null ? 0.45f : 1f);
         if (list == null) {
             currentList.setText("Shopping lists  ▾");
-            status.setText("Choose a list or create one to start shopping.");
+            currentList.setTooltipText(null);
+            rows.addView(text("Choose a list or create one to start shopping.", 14, muted));
             return;
         }
         preferences.edit().putString("list", list.optString("id")).apply();
@@ -639,26 +783,72 @@ public final class ShopActivity extends Activity {
         }
         sorted.sort(Comparator.comparingInt(item -> item.optInt("position")));
         ArrayList<JSONObject> active = new ArrayList<>();
-        ArrayList<JSONObject> purchased = new ArrayList<>();
+        ArrayList<JSONObject> today = new ArrayList<>();
+        ArrayList<JSONObject> previous = new ArrayList<>();
+        renderedDay = LocalDate.now();
+        Set<String> local = checkedToday();
+        ZoneId zone = ZoneId.systemDefault();
         for (JSONObject item : sorted) {
-            (item.optBoolean("checked") ? purchased : active).add(item);
+            if (!item.optBoolean("checked")) {
+                active.add(item);
+            } else if (Mealie.purchasedToday(item, renderedDay, zone, local)) {
+                today.add(item);
+            } else {
+                previous.add(item);
+            }
         }
         renderCategories(active);
-        if (!purchased.isEmpty()) {
-            Button section = button("Purchased (" + purchased.size() + ")  "
-                    + (purchasedExpanded ? "▴" : "▾"), false, () -> {
-                purchasedExpanded = !purchasedExpanded;
-                show(list);
-            });
-            section.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            LinearLayout.LayoutParams sectionSize = new LinearLayout.LayoutParams(-1, dp(48));
-            sectionSize.topMargin = dp(12);
-            rows.addView(section, sectionSize);
-            if (purchasedExpanded) renderCategories(purchased);
-        }
+        purchaseSection("Purchased today", today, todayExpanded, () -> todayExpanded = !todayExpanded);
+        purchaseSection("Previously purchased", previous, purchasedExpanded,
+                () -> purchasedExpanded = !purchasedExpanded);
         int remaining = active.size();
-        status.setText(sorted.isEmpty() ? "This list is empty."
-                : remaining + (remaining == 1 ? " item to get" : " items to get"));
+        if (sorted.isEmpty()) rows.addView(text("This list is empty.", 14, muted));
+        currentList.setTooltipText(remaining + (remaining == 1 ? " item to get" : " items to get"));
+    }
+
+    private void purchaseSection(String title, ArrayList<JSONObject> items, boolean expanded, Runnable toggle) {
+        if (items.isEmpty()) return;
+        Button section = button(title + " (" + items.size() + ")  " + (expanded ? "▴" : "▾"), false, () -> {
+            toggle.run();
+            show(list);
+        });
+        section.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(-1, -2);
+        size.topMargin = dp(12);
+        rows.addView(section, size);
+        if (expanded) renderCategories(items);
+    }
+
+    private Set<String> checkedToday() {
+        return LocalDate.now().toString().equals(preferences.getString("purchaseDay", ""))
+                ? new HashSet<>(preferences.getStringSet("checks", java.util.Collections.emptySet()))
+                : new HashSet<>();
+    }
+
+    private void check(String id, String name, boolean checked) {
+        change(() -> mealie.check(id, checked), () -> {
+            Set<String> ids = checkedToday();
+            if (checked) ids.add(id);
+            else ids.remove(id);
+            preferences.edit().putString("purchaseDay", LocalDate.now().toString())
+                    .putStringSet("checks", ids).apply();
+            dismissUndo();
+            if (!checked) return;
+            TextView notice = text("Purchased " + name, 15, paper);
+            notice.setSingleLine();
+            notice.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            notice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            undoBar.addView(notice, new LinearLayout.LayoutParams(0, -2, 1));
+            undoBar.addView(button("Undo", false, () -> check(id, name, false)));
+            undoBar.setVisibility(View.VISIBLE);
+            pollHandler.postDelayed(hideUndo, 8000);
+        });
+    }
+
+    private void dismissUndo() {
+        pollHandler.removeCallbacks(hideUndo);
+        undoBar.removeAllViews();
+        undoBar.setVisibility(View.GONE);
     }
 
     private void renderCategories(ArrayList<JSONObject> items) {
@@ -749,7 +939,7 @@ public final class ShopActivity extends Activity {
         if (checked) toggle.setPaintFlags(toggle.getPaintFlags() | android.graphics.Paint.STRIKE_THRU_TEXT_FLAG);
         toggle.setOnClickListener(view -> {
             toggle.setChecked(checked);
-            if (!busy) change(() -> mealie.check(id, !checked), () -> {});
+            if (!busy) check(id, name, !checked);
         });
         row.addView(toggle, new LinearLayout.LayoutParams(0, -2, 1));
         Button remove = button("×", false, () -> {
@@ -778,8 +968,7 @@ public final class ShopActivity extends Activity {
         // Discard any poll that started before this user action.
         pollGeneration++;
         busy = true;
-        CharSequence previousStatus = status.getText();
-        status.setText("Syncing with Mealie…");
+        connectionIcon.setAlpha(0.5f);
         showFormStatus("Syncing with Mealie…");
         worker.execute(() -> {
             try {
@@ -787,7 +976,7 @@ public final class ShopActivity extends Activity {
                 runOnUiThread(() -> {
                     if (isDestroyed()) return;
                     busy = false;
-                    status.setText(previousStatus);
+                    connectionIcon.setAlpha(1f);
                     showFormStatus("");
                     finish.run();
                 });
@@ -795,9 +984,14 @@ public final class ShopActivity extends Activity {
                 runOnUiThread(() -> {
                     if (isDestroyed()) return;
                     busy = false;
+                    connectionIcon.setAlpha(1f);
+                    if (!connecting && error instanceof Mealie.SessionExpired) {
+                        expired();
+                        return;
+                    }
                     String message = syncErrorMessage(error);
                     if (connecting) setConnectionError(message);
-                    status.setText(connecting ? previousStatus : message);
+                    else if (formStatus == null) Toast.makeText(this, message, Toast.LENGTH_LONG).show();
                     showFormStatus(message);
                 });
             }
@@ -862,6 +1056,9 @@ public final class ShopActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        pollHandler.removeCallbacks(hideUndo);
+        afterUnlock = null;
+        authentication.cancel();
         pollWorker.shutdownNow();
         worker.shutdown();
         super.onDestroy();

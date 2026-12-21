@@ -98,7 +98,7 @@ public final class MealieIntegrationTest {
 
         IOException invalidCredentials = assertThrows(IOException.class,
                 () -> Mealie.signIn(endpoint, "invalid@example.test", "incorrect"));
-        IOException expiredSession = assertThrows(IOException.class,
+        IOException expiredSession = assertThrows(Mealie.SessionExpired.class,
                 () -> new Mealie(endpoint, "expired-session").lists());
 
         assertTrue(invalidCredentials.getMessage().contains("email and password"));

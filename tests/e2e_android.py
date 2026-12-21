@@ -56,6 +56,10 @@ class MealieFixture(BaseHTTPRequestHandler):
             if self.server.unreachable:
                 self.connection.shutdown(socket.SHUT_RDWR)
                 return
+        for item in self.items:
+            if path == "/api/households/shopping/items/" + item["id"]:
+                self.reply(item)
+                return
         routes = {
             "/api/households/shopping/lists": page([{"id": "weekly", "name": "Weekly Shopping"}]),
             "/api/households/shopping/lists/weekly": {
@@ -75,6 +79,17 @@ class MealieFixture(BaseHTTPRequestHandler):
             self.reply(routes[path])
         else:
             self.reply({}, 404)
+
+    def do_PUT(self):
+        if not self.signed_in():
+            return
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        for item in self.items:
+            if self.path == "/api/households/shopping/items/" + item["id"]:
+                item["checked"] = data["checked"]
+                self.reply(item)
+                return
+        self.reply({}, 404)
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
@@ -149,18 +164,28 @@ def test_shopping(android, port):
     android.enter("https://your-mealie-server", f"http://10.0.2.2:{port}")
     android.enter("Mealie email", "shopper@example.test")
     android.enter("Password", "fixture-password")
+    if any(n.get("text") == "Save login with device unlock" and n.get("checked") == "true"
+           for n in android.nodes()):
+        android.tap("Save login with device unlock")
     android.tap("SIGN IN")
 
     android.wait_for("Weekly Shopping  ▾")
     android.assert_hidden("Refresh")
     android.wait_for("Produce")
     android.wait_for("Cherry tomatoes")
-    android.wait_for("Purchased (1)  ▾")
+    android.wait_for("Previously purchased (1)  ▾")
     android.assert_hidden("Lemons")
-    android.tap("Purchased (1)  ▾")
+    android.tap("Previously purchased (1)  ▾")
     android.wait_for("Lemons")
-    android.tap("Purchased (1)  ▴")
+    android.tap("Previously purchased (1)  ▴")
     android.assert_hidden("Lemons")
+
+    android.tap("Cherry tomatoes")
+    android.wait_for("Purchased today (1)  ▾")
+    android.wait_for("Previously purchased (1)  ▾")
+    android.tap("Undo")
+    android.wait_for("Cherry tomatoes")
+    android.assert_hidden("Purchased today (1)  ▾")
 
     appearance = next(
         node.get("content-desc") for node in android.nodes()
@@ -168,11 +193,14 @@ def test_shopping(android, port):
     )
     android.tap(appearance)
     android.wait_for("Switch to light mode" if appearance == "Switch to dark mode" else "Switch to dark mode")
+    toggle = android.wait_for("Keep screen on")
+    assert toggle.get("checked") == "false"
+    assert toggle.get("class") == "android.widget.ToggleButton"
     android.tap("Keep screen on")
     assert android.wait_for("Keep screen on").get("checked") == "true"
     assert "KEEP_SCREEN_ON" in android.shell("dumpsys", "window")
 
-    android.tap("Add")
+    android.tap("Add item")
     android.tap("Choose food  ▾")
     android.enter("Search foods", "Skyr")
     android.tap("SEARCH")
@@ -194,14 +222,14 @@ def test_polling(android, fixture, screenshot):
     })
     android.wait_for("Pears")
     fixture.unreachable = True
-    android.wait_for("Connection !")
+    android.wait_for("Connection error")
     android.wait_for("Pears")
     if screenshot:
         screenshot.parent.mkdir(parents=True, exist_ok=True)
         screenshot.write_bytes(subprocess.check_output(
             [*android.command, "exec-out", "screencap", "-p"], timeout=30
         ))
-    android.tap("Connection !")
+    android.tap("Connection error")
     android.wait_for("Connection error")
     assert any(node.get("text", "").startswith("Could not sync.") for node in android.nodes())
     android.tap("SETTINGS")
@@ -209,7 +237,7 @@ def test_polling(android, fixture, screenshot):
     android.tap("CANCEL")
     fixture.unreachable = False
     deadline = time.monotonic() + 18
-    while any(node.get("text") == "Connection !" for node in android.nodes()):
+    while any(node.get("content-desc") == "Connection error" for node in android.nodes()):
         assert time.monotonic() < deadline, "Sync indicator stayed visible after recovery"
 
     for key in ("KEYCODE_HOME", "KEYCODE_SLEEP"):
@@ -225,6 +253,39 @@ def test_polling(android, fixture, screenshot):
         while fixture.list_reads == reads:
             assert time.monotonic() < deadline, f"Polling did not resume after {key}"
             time.sleep(0.25)
+
+
+def test_scrolling(android):
+    MealieFixture.items.extend(
+        {"id": f"extra-{i}", "display": f"Groceries {i}", "checked": False}
+        for i in range(40)
+    )
+    android.wait_for("Groceries 0")
+    width, height = map(int, re.findall(r"(\d+)x(\d+)", android.shell("wm", "size"))[-1])
+    x = str(width // 2)
+    top, bottom = str(height // 6), str(height * 4 // 5)
+    android.shell("input", "swipe", x, bottom, x, top, "300")
+    android.assert_hidden("Weekly Shopping  ▾")
+    assert all(n.get("content-desc") != "Keep screen on" for n in android.nodes())
+    android.shell("input", "swipe", x, top, x, str(height // 3), "500")
+    android.assert_hidden("Cherry tomatoes")
+    android.wait_for("Weekly Shopping  ▾")
+    android.wait_for("Connection")
+    android.tap("Add item")
+    android.wait_for("Item name")
+    android.tap("CANCEL")
+    appearance = next(n.get("content-desc") for n in android.nodes()
+                      if n.get("content-desc") in {"Switch to light mode", "Switch to dark mode"})
+    android.tap(appearance)
+    android.wait_for("Add item")
+    assert android.wait_for("Keep screen on").get("checked") == "true"
+    android.tap("Keep screen on")
+    assert android.wait_for("Keep screen on").get("checked") == "false"
+    android.assert_hidden("Mealie Shop")
+    assert any(n.get("text", "").startswith("Groceries ") for n in android.nodes())
+    android.shell("input", "swipe", x, top, x, bottom, "100")
+    android.wait_for("Cherry tomatoes")
+    android.wait_for("Weekly Shopping  ▾")
 
 
 def main():
@@ -246,6 +307,7 @@ def main():
         try:
             test_shopping(android, fixture.server_port)
             test_polling(android, fixture, args.screenshot)
+            test_scrolling(android)
         finally:
             fixture.shutdown()
             worker.join()
